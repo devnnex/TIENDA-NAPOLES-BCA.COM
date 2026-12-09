@@ -48,9 +48,9 @@ for(const method of ['cash','transfer','breb','card','mixed'])for(const action o
   assert.equal(app.calls.filter(call=>call==='print').length,action==='print'?1:0);
  });
 }
-test('BCA no abre ni imprime cuando el servidor rechaza el cierre',async()=>{
+test('BCA la apertura prioritaria no confirma ni imprime un cierre rechazado',async()=>{
  const app=setup('cash',false);await app.context.process(app.form,{value:'print'});
- assert.equal(app.calls.includes('drawer'),false);assert.equal(app.calls.includes('print'),false);
+ assert.equal(app.calls.filter(call=>call==='drawer').length,1);assert.equal(app.calls.includes('print'),false);
  assert.equal(app.calls.some(call=>typeof call==='object'),false);
 });
 
