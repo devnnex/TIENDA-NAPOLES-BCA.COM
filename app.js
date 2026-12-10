@@ -14043,12 +14043,31 @@ const App = (() => {
 
   const ADMIN_USER_CACHE_KEY = "la_licorera_17_admin_user_v1";
 
+  // Authentication has one request per attempt, a finite wait and no automatic retry.
+  const adminLoginRpc = async (name, payload) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer;
+    try {
+      let query = state.sb.rpc(name, payload);
+      if (controller && typeof query?.abortSignal === "function") query = query.abortSignal(controller.signal);
+      return await Promise.race([query, new Promise(resolve => {
+        timer = window.setTimeout(() => {
+          controller?.abort();
+          resolve({ data: null, error: { message: "timeout" } });
+        }, 8000);
+      })]);
+    } finally { window.clearTimeout(timer); }
+  };
+
+  // Yield before optional startup work so the authenticated controls can paint.
+  const yieldAdminLogin = () => new Promise(resolve => window.setTimeout(resolve, 0));
+
   const waitForAdminLogin = async () => {
     const storedToken = localStorage.getItem("la_licorera_17_admin_token") || "";
     if (storedToken) {
       state.authToken = storedToken;
       state.sb.setAuthToken(storedToken);
-      const user = await dbQuiet(state.sb.rpc("getCurrentUser", { auth_token: storedToken }), null);
+      const user = await dbQuiet(adminLoginRpc("getCurrentUser", { auth_token: storedToken }), null);
       if (user) {
         state.currentUser = user;
         localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(user));
@@ -14065,31 +14084,41 @@ const App = (() => {
     setLoading(false);
     applyCurrentUser();
     refreshIcons();
+    let loginInProgress = false;
     return new Promise((resolve) => {
       const form = $("#loginForm");
       form?.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (loginInProgress || state.currentUser) return;
+        loginInProgress = true;
         const button = form.querySelector("[type='submit']");
         const errorBox = $("#loginError");
         if (button) button.disabled = true;
         if (errorBox) errorBox.textContent = "";
-        const session = await dbQuiet(state.sb.rpc("login", {
-          username: form.username.value.trim(),
-          pin: form.pin.value
-        }), null);
-        if (!session?.token || !session?.user) {
-          if (errorBox) errorBox.textContent = "Usuario o PIN incorrectos.";
-          if (button) button.disabled = false;
-          return;
+        try {
+          const session = await dbQuiet(adminLoginRpc("login", {
+            username: form.username.value.trim(),
+            pin: form.pin.value
+          }), null);
+          if (!session?.token || !session?.user) {
+            if (errorBox) errorBox.textContent = "Usuario o PIN incorrectos.";
+            if (button) button.disabled = false;
+            return;
+          }
+          state.authToken = session.token;
+          state.currentUser = session.user;
+          state.sb.setAuthToken(session.token);
+          localStorage.setItem("la_licorera_17_admin_token", session.token);
+          localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(session.user));
+          applyCurrentUser();
+          setLoading(true);
+          resolve(true);
+        } finally {
+          loginInProgress = false;
+          if (!state.currentUser) {
+            if (button) button.disabled = false;
+          }
         }
-        state.authToken = session.token;
-        state.currentUser = session.user;
-        state.sb.setAuthToken(session.token);
-        localStorage.setItem("la_licorera_17_admin_token", session.token);
-        localStorage.setItem(ADMIN_USER_CACHE_KEY, JSON.stringify(session.user));
-        applyCurrentUser();
-        setLoading(true);
-        resolve(true);
       });
     });
   };
@@ -14456,6 +14485,7 @@ const App = (() => {
   };
 
   const initAdmin = async () => {
+    state.adminStartupPending = true;
     setLoading(true);
     const loginUrl = new URL(location.href);
     const credentialParams = ["username", "pin", "initialFullName", "initialUsername", "initialPin"];
@@ -14463,10 +14493,13 @@ const App = (() => {
     credentialParams.forEach((key) => loginUrl.searchParams.delete(key));
     if (hadCredentialParams) history.replaceState(null, "", `${loginUrl.pathname}${loginUrl.search}${loginUrl.hash}`);
     const pendingScan = new URLSearchParams(location.search).get("scan") || "";
+    const durableReady = hydrateDurableLocalState();
+    void durableReady.catch(() => {});
     await waitForAdminLogin();
+    await durableReady;
     const bootstrapReady = loadBootstrap();
     loadInventoryStore();
-    void loadUsers().then(renderUsers);
+    state.adminStartupPending = false;
     state.soundEnabled = localStorage.getItem("waiter_alarm_enabled") !== "0";
     if (state.soundEnabled) localStorage.setItem("waiter_alarm_enabled", "1");
     const initialSection = pendingScan ? "service" : (location.hash.replace("#", "") || "dashboard");
@@ -14481,6 +14514,8 @@ const App = (() => {
     startAdminPolling();
     startAlarmLoop();
     setLoading(false);
+    await yieldAdminLogin();
+    void loadUsers().then(renderUsers);
     await bootstrapReady;
     void ensurePresetCategories();
     const currentSection = state.activeAdminSection || location.hash.replace("#", "") || initialSection;
@@ -14522,7 +14557,7 @@ const App = (() => {
   };
 
   const resumeRealtimeReception = () => {
-    if (document.hidden) return;
+    if (document.hidden || state.adminStartupPending) return;
     void flushPeerRefreshes();
     if (state.page === "client" && state.currentTable) {
       subscribeClient();
@@ -14539,7 +14574,7 @@ const App = (() => {
   };
 
   const init = async () => {
-    await hydrateDurableLocalState();
+    if (document.body.dataset.page !== "admin") await hydrateDurableLocalState();
     document.addEventListener("wheel", (event) => {
       const input = event.target instanceof Element ? event.target.closest('input[type="number"]') : null;
       if (!input || document.activeElement !== input) return;
