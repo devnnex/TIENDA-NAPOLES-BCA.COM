@@ -14,7 +14,7 @@ const form = {
 };
 const elements = {
   "#consumptionSelection": { hidden: false },
-  "#consumptionSelectionLines": { innerHTML: "" },
+  "#consumptionSelectionLines": { innerHTML: "", append() {} },
   "#consumptionSelectionCount": { textContent: "" },
   "#consumptionSelectionTotal": { textContent: "" },
   "#consumptionQueueButton": { innerHTML: "" },
@@ -41,7 +41,8 @@ const context = vm.createContext({
   currencyInputNumber: (input) => Number(String(input.value).replace(/\D/g, "")),
   toast: () => {},
   window: { requestAnimationFrame: (callback) => callback() },
-  document: { createElement: () => {
+  document: { createElement: (tag) => {
+    if (tag === "div") return { innerHTML: "", firstElementChild: { classList: { toggle() {} }, replaceWith() {}, remove() {} } };
     const listeners = {};
     replacementInput = {
       value: "", setAttribute() {}, focus() {}, select() {}, setSelectionRange() {},
