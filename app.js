@@ -1324,8 +1324,9 @@ const App = (() => {
   };
   const loadBootstrap = async () => {
     if (bootstrapPromise) return bootstrapPromise;
+    const readScope = state.authToken || "";
     const applyBootstrap = (data) => {
-      if (!data) return false;
+      if (!data?.business || !Array.isArray(data.tables) || !Array.isArray(data.categories) || !Array.isArray(data.items)) return false;
       state.business = data.business || {
         business_name: "Tu restaurante",
         subtitle: "Servicio a la mesa rapido y claro",
@@ -1343,17 +1344,20 @@ const App = (() => {
     };
     let hasCachedBootstrap = false;
     try {
-      hasCachedBootstrap = applyBootstrap(JSON.parse(localStorage.getItem(bootstrapCacheKey()) || "null"));
+      if (!state.coreDirectReadSucceeded && !state.syncFresh.core) hasCachedBootstrap = applyBootstrap(JSON.parse(localStorage.getItem(bootstrapCacheKey()) || "null"));
     } catch (error) {
       hasCachedBootstrap = false;
     }
     bootstrapPromise = (async () => {
+      // El arranque administrativo usa la misma lectura protegida que la sincronizacion.
+      if (state.page === "admin") return refreshCoreNow();
       const params = new URLSearchParams(location.search);
       const accessCode = params.get("mesa") || params.get("table") || params.get("t") || params.get("qr") || "";
       const data = await dbQuiet(state.sb.rpc("getBootstrapData", {
         auth_token: state.authToken || "",
         table_access_code: accessCode
       }), null);
+      if ((state.authToken || "") !== readScope) return false;
       if (data) {
         applyBootstrap(data);
         persistBootstrapCache();
@@ -5214,6 +5218,7 @@ const App = (() => {
     const readScope = state.authToken || "";
     state.readBudget?.touch("admin-snapshot",readScope);
     const snapshot = await readRealtimeData(state.sb.rpc("getAdminSnapshot", { auth_token: state.authToken }));
+    if ((state.authToken || "") !== readScope) return false;
     state.readBudget?.settled("admin-snapshot",Boolean(snapshot && Array.isArray(snapshot.requests) && Array.isArray(snapshot.sessions)),readScope);
     if (snapshot?.pos_features) { state.posFeatures = snapshot.pos_features; if (!state.drawerReceiverTimer) startDrawerReceiver(); }
     else if (!navigator.onLine && typeof readOfflineAdminSnapshot === "function") state.posFeatures = readOfflineAdminSnapshot()?.posFeatures || {};
@@ -5227,6 +5232,7 @@ const App = (() => {
     const missingIds = [...knownPending.keys()].filter((id) => !incoming.has(id) || !livePending.has(id));
     for (let offset = 0; offset < missingIds.length; offset += 100) {
       const confirmed = await readRealtimeData(state.sb.from("service_requests").select("*").in("id", missingIds.slice(offset, offset + 100)));
+      if ((state.authToken || "") !== readScope) return false;
       if (Array.isArray(confirmed)) confirmed.forEach((request) => incoming.set(request.id, request));
     }
     // Al recargar, la caché sola no prueba que una solicitud siga pendiente.
@@ -5258,8 +5264,24 @@ const App = (() => {
     return true;
   };
 
-  const mergePendingCoreData = (remote,queue) => {
-    const records = queue?.blockingRecords || [];
+  const mergePendingCoreData = (remote,queue,baseline = null) => {
+    const records = [...(queue?.blockingRecords || [])];
+    if (baseline) {
+      for (const [entity,key] of [['restaurant_tables','tables'],['menu_categories','categories'],['menu_items','items']]) {
+        const before = new Map((baseline[key] || []).map((row) => [row.id,row]));
+        const current = new Map((state[key] || []).map((row) => [row.id,row]));
+        before.forEach((row,id) => { if (!current.has(id)) records.push({entity,recordIds:[id],method:'DELETE'}); });
+        current.forEach((row,id) => {
+          const previous = before.get(id);
+          const changedFields = Object.keys({...previous,...row}).filter((field) => field !== 'id'
+            && JSON.stringify(previous?.[field]) !== JSON.stringify(row[field]));
+          if (!previous || changedFields.length) records.push({entity,recordIds:[id],method:previous?'PATCH':'POST',changedFields});
+        });
+      }
+      const changedFields = Object.keys({...baseline.business,...state.business}).filter((field) => field !== 'id'
+        && JSON.stringify(baseline.business?.[field]) !== JSON.stringify(state.business?.[field]));
+      if (changedFields.length) records.push({entity:'business_settings',method:'PATCH',changedFields});
+    }
     const result = { ...remote };
     for (const [entity,key] of [['restaurant_tables','tables'],['menu_categories','categories'],['menu_items','items']]) {
       const pending = records.filter((record) => record.entity === entity);
@@ -5302,20 +5324,23 @@ const App = (() => {
     coreRefreshPromise = (async () => {
       const readScope = state.authToken || "";
       state.readBudget?.touch("core",readScope);
+      const baseline = JSON.parse(JSON.stringify({business:state.business,tables:state.tables,categories:state.categories,items:state.items}));
       const queue = typeof getOfflineSyncStatus === 'function' ? await getOfflineSyncStatus() : {blockingRecords:[]};
       if (typeof setScopedCoreRead === 'function') await setScopedCoreRead(Array.isArray(queue.blockingRecords));
+      if ((state.authToken || "") !== readScope) return false;
       const params = new URLSearchParams(location.search);
       const data = await dbQuiet(state.sb.rpc('getBootstrapData',{
-        auth_token:state.authToken || '',
+        auth_token:readScope,
         table_access_code:state.currentTable ? tableCode(state.currentTable) : params.get('mesa') || params.get('table') || params.get('t') || params.get('qr') || ''
       }),null);
+      if ((state.authToken || "") !== readScope) return false;
       const businessLoaded = Boolean(data?.business);
       state.readBudget?.settled("core",Boolean(data?.business && Array.isArray(data?.tables) && Array.isArray(data?.categories) && Array.isArray(data?.items)),readScope);
       const coreLoaded = Array.isArray(data?.tables) && Array.isArray(data?.categories) && Array.isArray(data?.items);
       state.syncFresh ||= {};
       let coreChanged = false;
       if (businessLoaded && coreLoaded) {
-        const fresh = mergePendingCoreData(data,queue);
+        const fresh = mergePendingCoreData(data,queue,baseline);
         coreChanged = JSON.stringify([state.business,state.tables,state.categories,state.items])
           !== JSON.stringify([fresh.business,fresh.tables,fresh.categories,fresh.items]);
         if (coreChanged) {
